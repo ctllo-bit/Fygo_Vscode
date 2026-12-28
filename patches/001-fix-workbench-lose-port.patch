@@ -1,12 +1,30 @@
 --- a/lib/vscode/src/vs/code/browser/workbench/workbench.ts
 +++ b/lib/vscode/src/vs/code/browser/workbench/workbench.ts
-@@ -613,7 +613,10 @@
+@@ -467,12 +467,16 @@
+ 			}
+ 		});
+ 
++		// [webClientServer.ts](../../../server/node/webClientServer.ts#L447)
+ 		// If no workspace is provided through the URL, check for config
+-		// attribute from server
+ 		if (!foundWorkspace) {
++			// If the startup parameters include default-folder or default-workspace, fix lose port that terminal close.
++			// The webClientServer server passes in folderUri / workspaceUri using the old authority.
+ 			if (config.folderUri) {
++				config.folderUri.authority = location.host;
+ 				workspace = { folderUri: URI.revive(config.folderUri) };
+ 			} else if (config.workspaceUri) {
++				config.workspaceUri.authority = location.host;
+ 				workspace = { workspaceUri: URI.revive(config.workspaceUri) };
+ 			}
+ 		}
+@@ -613,7 +617,10 @@
  	if (!configElement || !configElementAttribute) {
  		throw new Error('Missing web configuration element');
  	}
 -	const config: IWorkbenchConstructionOptions & { folderUri?: UriComponents; workspaceUri?: UriComponents; callbackRoute: string } = JSON.parse(configElementAttribute);
 +
-+	// 81-row src/vs/platform/remote/browser/remoteAuthorityResolverService.ts
++	// [remoteAuthorityResolverService.ts](../../../platform/remote/browser/remoteAuthorityResolverService.ts#L81)
 +	// Set remoteAuthority to location.host so explicit ports bypass the 443/80 fallback.
 +	const config: IWorkbenchConstructionOptions & { folderUri?: UriComponents; workspaceUri?: UriComponents; callbackRoute: string } = { ...JSON.parse(configElementAttribute), remoteAuthority: location.host };
  	const secretStorageKeyPath = readCookie('vscode-secret-key-path');

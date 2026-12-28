@@ -1,0 +1,14 @@
+--- a/lib/vscode/src/vs/code/browser/workbench/workbench.ts
++++ b/lib/vscode/src/vs/code/browser/workbench/workbench.ts
+@@ -613,7 +613,10 @@
+ 	if (!configElement || !configElementAttribute) {
+ 		throw new Error('Missing web configuration element');
+ 	}
+-	const config: IWorkbenchConstructionOptions & { folderUri?: UriComponents; workspaceUri?: UriComponents; callbackRoute: string } = JSON.parse(configElementAttribute);
++
++	// 81-row src/vs/platform/remote/browser/remoteAuthorityResolverService.ts
++	// Set remoteAuthority to location.host so explicit ports bypass the 443/80 fallback.
++	const config: IWorkbenchConstructionOptions & { folderUri?: UriComponents; workspaceUri?: UriComponents; callbackRoute: string } = { ...JSON.parse(configElementAttribute), remoteAuthority: location.host };
+ 	const secretStorageKeyPath = readCookie('vscode-secret-key-path');
+ 	const secretStorageCrypto = secretStorageKeyPath && ServerKeyedAESCrypto.supported()
+ 		? new ServerKeyedAESCrypto(secretStorageKeyPath) : new TransparentCrypto();
