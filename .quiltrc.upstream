@@ -1,12 +1,10 @@
-# 补丁目录
 QUILT_PATCHES=patches
+QUILT_SERIES=series
+QUILT_PC=.pc
 
 # 补丁格式设置（不包含时间戳，避免不必要的差异）
 QUILT_DIFF_ARGS="--no-timestamps --no-index -p ab --color=auto"
 QUILT_REFRESH_ARGS="--no-timestamps --no-index -p ab"
-
-# 补丁系列文件
-QUILT_SERIES=series
 
 # 在 push/pop 时自动创建备份
 QUILT_BACKUP=1
