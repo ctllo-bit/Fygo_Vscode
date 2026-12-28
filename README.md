@@ -39,3 +39,24 @@
   ```bash
   make build
   ```
+
+# Quilt 补丁栈管理
+- patches：上游适配与修复。
+- patches_fygo：Fygo 自己的功能和定制。
+
+## 上游补丁栈
+  ```bash
+  make push
+  make pop
+  ./scripts/quilt-upstream.sh new xxx
+  ./scripts/quilt-upstream.sh add xxx
+  ./scripts/quilt-upstream.sh refresh
+  ```
+## Fygo 补丁栈
+  ```bash
+  make fy-push
+  make fy-pop
+  ./scripts/quilt-fygo.sh new xxx
+  ./scripts/quilt-fygo.sh add xxx
+  ./scripts/quilt-fygo.sh refresh
+  ```
