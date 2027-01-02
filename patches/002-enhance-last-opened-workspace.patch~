@@ -1,0 +1,245 @@
+--- a/lib/vscode/src/vs/server/node/serverServices.ts
++++ b/lib/vscode/src/vs/server/node/serverServices.ts
+@@ -108,6 +108,7 @@
+ import { McpGalleryManifestIPCService } from '../../platform/mcp/common/mcpGalleryManifestServiceIpc.js';
+ import { SANDBOX_HELPER_CHANNEL_NAME, SandboxHelperChannel } from '../../platform/sandbox/common/sandboxHelperIpc.js';
+ import { SandboxHelperService } from '../../platform/sandbox/node/sandboxHelper.js';
++import { WorkspaceHistoryChannel } from './workspaceHistoryChannel.js';
+ 
+ const eventPrefix = 'monacoworkbench';
+ 
+@@ -402,6 +403,7 @@
+ 		const languagePackService = accessor.get(ILanguagePackService);
+ 		const remoteExtensionEnvironmentChannel = new RemoteAgentEnvironmentChannel(connectionToken, environmentService, userDataProfilesService, extensionHostStatusService, logService);
+ 		socketServer.registerChannel('remoteextensionsenvironment', remoteExtensionEnvironmentChannel);
++		socketServer.registerChannel('workspaceHistory', new WorkspaceHistoryChannel(environmentService));
+ 
+ 		const telemetryChannel = new ServerTelemetryChannel(accessor.get(IServerTelemetryService), oneDsAppender);
+ 		socketServer.registerChannel('telemetry', telemetryChannel);
+--- a/lib/vscode/src/vs/server/node/webClientServer.ts
++++ b/lib/vscode/src/vs/server/node/webClientServer.ts
+@@ -7,13 +7,14 @@
+ import type * as http from 'http';
+ import * as cookie from 'cookie';
+ import * as crypto from 'crypto';
++import { readLastOpenedWorkspace } from './workspaceHistoryChannel.js';
+ import { isEqualOrParent } from '../../base/common/extpath.js';
+ import { getMediaMime } from '../../base/common/mime.js';
+ import { isLinux } from '../../base/common/platform.js';
+ import { ILogService, LogLevel } from '../../platform/log/common/log.js';
+ import { IServerEnvironmentService } from './serverEnvironmentService.js';
+ import { extname, dirname, join, normalize, posix, resolve } from '../../base/common/path.js';
+-import { FileAccess, connectionTokenCookieName, connectionTokenQueryName, Schemas, builtinExtensionsPath } from '../../base/common/network.js';
++import { FileAccess, connectionTokenCookieName, connectionTokenQueryName, builtinExtensionsPath } from '../../base/common/network.js';
+ import { generateUuid } from '../../base/common/uuid.js';
+ import { IProductService } from '../../platform/product/common/productService.js';
+ import { ServerConnectionToken, ServerConnectionTokenType } from './serverConnectionToken.js';
+@@ -406,8 +407,6 @@
+ 		const callbackRoute = posix.join(basePath, this._productPath, CALLBACK_PATH);
+ 		const webExtensionRoute = posix.join(basePath, this._productPath, WEB_EXTENSION_PATH);
+ 
+-		const resolveWorkspaceURI = (defaultLocation?: string) => defaultLocation && URI.file(resolve(defaultLocation)).with({ scheme: Schemas.vscodeRemote, authority: remoteAuthority });
+-
+ 		const filePath = FileAccess.asFileUri(`vs/code/browser/workbench/workbench${this._environmentService.isBuilt ? '' : '-dev'}.html`).fsPath;
+ 		const authSessionInfo = !this._environmentService.isBuilt && this._environmentService.args['github-auth'] ? {
+ 			id: generateUuid(),
+@@ -436,6 +435,7 @@
+ 			} catch (err) {/* Ignore Error */ }
+ 		}
+ 
++		const initial = await readLastOpenedWorkspace();
+ 		const workbenchWebConfiguration = {
+ 			remoteAuthority,
+ 			serverBasePath: basePath,
+@@ -444,8 +444,8 @@
+ 			settingsSyncOptions: !this._environmentService.isBuilt && this._environmentService.args['enable-sync'] ? { enabled: true } : undefined,
+ 			enableWorkspaceTrust: !this._environmentService.args['disable-workspace-trust'],
+ 			enabledExtensionProposedApi: this._environmentService.args['enable-proposed-api'],
+-			folderUri: resolveWorkspaceURI(this._environmentService.args['default-folder']),
+-			workspaceUri: resolveWorkspaceURI(this._environmentService.args['default-workspace']),
++			folderUri: initial.folderUri,
++			workspaceUri: initial.workspaceUri,
+ 			productConfiguration,
+ 			callbackRoute: callbackRoute
+ 		};
+--- /dev/null
++++ b/lib/vscode/src/vs/server/node/workspaceHistoryChannel.ts
+@@ -0,0 +1,117 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import * as os from 'os';
++import * as fs from 'fs/promises';
++import { join, resolve } from '../../base/common/path.js';
++import { Event } from '../../base/common/event.js';
++import { IServerChannel } from '../../base/parts/ipc/common/ipc.js';
++import { RemoteAgentConnectionContext } from '../../platform/remote/common/remoteAgentEnvironment.js';
++import { parseArgs, ErrorReporter } from '../../platform/environment/node/argv.js';
++import { URI } from '../../base/common/uri.js';
++import { Schemas } from '../../base/common/network.js';
++import { serverOptions } from './serverEnvironmentService.js';
++import product from '../../platform/product/common/product.js';
++
++export interface LastOpenedWorkspace {
++	type: 'folder' | 'workspace' | string;
++	uri: string;
++}
++
++const errorReporter: ErrorReporter = {
++	onMultipleValues: (id: string, usedValue: string) => {
++		console.error(`Option '${id}' can only be defined once. Using value ${usedValue}.`);
++	},
++	onEmptyValue: (id) => {
++		console.error(`Ignoring option '${id}': Value must not be empty.`);
++	},
++	onUnknownOption: (id) => {
++		console.error(`Ignoring option '${id}': not supported for server.`);
++	},
++	onDeprecatedOption: (deprecatedOption: string, message) => {
++		console.warn(`Option '${deprecatedOption}' is deprecated: ${message}`);
++	}
++};
++
++const args = parseArgs(process.argv.slice(2), serverOptions, errorReporter);
++const REMOTE_DATA_FOLDER = args['server-data-dir'] || process.env['VSCODE_AGENT_FOLDER'] || join(os.homedir(), product.serverDataFolderName || '.vscode-remote');
++const targetFile = join(REMOTE_DATA_FOLDER, 'coder.json');
++const defaultFolderUri = resolveWorkspaceURI(args['default-folder'] || process.env['VSCODE_DEFAULT_FOLDER']);
++const defaultWorkspaceUri = resolveWorkspaceURI(args['default-workspace'] || process.env['VSCODE_DEFAULT_WORKSPACE']);
++
++export class WorkspaceHistoryChannel implements IServerChannel<RemoteAgentConnectionContext> {
++
++	listen<T>(_context: RemoteAgentConnectionContext, _event: string): Event<T> {
++		throw new Error('Invalid listen');
++	}
++
++	async call(_context: RemoteAgentConnectionContext, command: string, arg?: unknown): Promise<any> {
++		switch (command) {
++			case 'saveLastOpenedWorkspace': {
++				await this._writeJsonAtomic(targetFile, arg as LastOpenedWorkspace);
++				return { ok: true, file: targetFile };
++			}
++			default:
++				throw new Error(`Invalid workspace history command: ${command}`);
++		}
++	}
++
++	private async _writeJsonAtomic(targetPath: string, data: LastOpenedWorkspace): Promise<void> {
++		const content = JSON.stringify(data, null, 4) + '\n';
++		const tempFile = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
++
++		try {
++			await fs.mkdir(join(targetPath, '..'), { recursive: true });
++			await fs.writeFile(tempFile, content, 'utf8');
++			await fs.rename(tempFile, targetPath);
++		} catch (error) {
++			await fs.unlink(tempFile).catch(() => { });
++			throw error;
++		}
++	}
++}
++
++function resolveWorkspaceURI(defaultLocation?: string): URI | undefined {
++	return defaultLocation
++		? URI.file(resolve(defaultLocation)).with({ scheme: Schemas.vscodeRemote })
++		: undefined;
++}
++
++export async function readLastOpenedWorkspace(): Promise<{ folderUri?: URI | undefined; workspaceUri?: URI | undefined }> {
++	const entry = await readLastEntry();
++	// No valid history: fall back to CLI defaults.
++	if (!entry) {
++		console.warn('[WorkspaceHistory] No valid workspace history found and falling back to CLI defaults.');
++		return { folderUri: defaultFolderUri, workspaceUri: defaultWorkspaceUri };
++	}
++
++	// History takes precedence over CLI defaults.
++	if (entry.type === 'folder') {
++		return { folderUri: resolveWorkspaceURI(entry.uri), workspaceUri: undefined };
++	}
++	if (entry.type === 'workspace') {
++		return { folderUri: undefined, workspaceUri: resolveWorkspaceURI(entry.uri) };
++	}
++}
++
++async function readLastEntry(): Promise<LastOpenedWorkspace | undefined> {
++	try {
++		const raw = (await fs.readFile(targetFile, 'utf8')).trim();
++		if (!raw) {
++			return undefined;
++		}
++
++		const data = JSON.parse(raw) as Partial<LastOpenedWorkspace>;
++		if ((data.type === 'folder' || data.type === 'workspace') && typeof data.uri === 'string' && data.uri.length > 0) {
++			return { type: data.type, uri: data.uri };
++		}
++		return undefined;
++	} catch (error: any) {
++		if (error?.code !== 'ENOENT') {
++			console.warn(error?.message ?? error);
++		}
++		return undefined;
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/workspaces/browser/lastOpenedWorkspace.contribution.ts
+@@ -0,0 +1,48 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { Disposable } from '../../../../base/common/lifecycle.js';
++import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
++import { IRemoteAgentService } from '../../../services/remote/common/remoteAgentService.js';
++import { isFolderToOpen, isWorkspaceToOpen } from '../../../../platform/window/common/window.js';
++import { IBrowserWorkbenchEnvironmentService } from '../../../../workbench/services/environment/browser/environmentService.js';
++import { LastOpenedWorkspace } from '../../../../server/node/workspaceHistoryChannel.js';
++
++export class LastOpenedWorkspaceContribution extends Disposable implements IWorkbenchContribution {
++
++	static readonly ID = 'workbench.contrib.lastOpenedWorkspace';
++
++	constructor(
++		@IBrowserWorkbenchEnvironmentService private readonly environmentService: IBrowserWorkbenchEnvironmentService,
++		@IRemoteAgentService private readonly remoteAgentService: IRemoteAgentService
++	) {
++		super();
++		void this._saveLastOpenedWorkspace();
++	}
++	// The server-side channel runs in the remote agent process and cannot access IWorkspaceContextService.
++	private async _saveLastOpenedWorkspace(): Promise<void> {
++		let entry: LastOpenedWorkspace | undefined;
++		try {
++			const workspace = this.environmentService.options?.workspaceProvider?.workspace;
++			if (workspace && isFolderToOpen(workspace)) {
++				entry = { type: 'folder', uri: workspace.folderUri.fsPath };
++			} else if (workspace && isWorkspaceToOpen(workspace)) {
++				entry = { type: 'workspace', uri: workspace.workspaceUri.fsPath };
++			}
++			if (!entry) { return; }
++
++			const connection = this.remoteAgentService.getConnection();
++			if (!connection) {
++				throw new Error('Cannot save last opened workspace: remote connection is unavailable.');
++			}
++
++			await connection.getChannel('workspaceHistory').call<void>('saveLastOpenedWorkspace', entry);
++		} catch (error) {
++			console.error('Failed to save last opened workspace:', error);
++		}
++	}
++}
++
++registerWorkbenchContribution2(LastOpenedWorkspaceContribution.ID, LastOpenedWorkspaceContribution, WorkbenchPhase.BlockRestore);
+--- a/lib/vscode/src/vs/workbench/workbench.common.main.ts
++++ b/lib/vscode/src/vs/workbench/workbench.common.main.ts
+@@ -482,6 +482,7 @@
+ // Workspaces
+ import './contrib/workspaces/browser/workspaces.contribution.js';
+ import './contrib/workspaces/browser/folderLocationWorkingSets.contribution.js';
++import './contrib/workspaces/browser/lastOpenedWorkspace.contribution.js';
+ 
+ // List
+ import './contrib/list/browser/list.contribution.js';
